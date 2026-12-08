@@ -1,5 +1,7 @@
+import hmac
 import json
 import os
+from datetime import datetime
 from html import escape
 
 import altair as alt
@@ -8,6 +10,32 @@ import streamlit as st
 
 APP_ICON = os.path.join(os.path.dirname(__file__), "static", "apple-touch-icon.png")
 st.set_page_config(page_title="AI Travel Companion", page_icon=APP_ICON, layout="wide", initial_sidebar_state="collapsed")
+
+# ==================== 访问密码 ====================
+try:
+    APP_PASSWORD = st.secrets.get("APP_PASSWORD", "")
+except Exception:
+    APP_PASSWORD = ""
+
+if APP_PASSWORD and not st.session_state.get("_authed"):
+    st.markdown(
+        "<div style='max-width:360px;margin:18vh auto 0;text-align:center'>"
+        "<div style='font-size:2.2rem'>🔒</div>"
+        "<h3 style='margin:.4rem 0 1.2rem'>这是私人行程</h3></div>",
+        unsafe_allow_html=True,
+    )
+    _left, _mid, _right = st.columns([1, 1.2, 1])
+    with _mid:
+        with st.form("gate"):
+            _pwd = st.text_input("访问密码", type="password", label_visibility="collapsed", placeholder="请输入访问密码")
+            _ok = st.form_submit_button("进入", use_container_width=True, type="primary")
+        if _ok:
+            if hmac.compare_digest(_pwd, str(APP_PASSWORD)):
+                st.session_state["_authed"] = True
+                st.rerun()
+            else:
+                st.error("密码不正确")
+    st.stop()
 
 ENDPOINT = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
 MODEL_ID = os.getenv("ARK_MODEL_ID", "")
@@ -587,6 +615,111 @@ for state_key, default in (
     if state_key not in st.session_state:
         st.session_state[state_key] = default
 
+
+# ==================== 云端持久化（Cloudflare D1） ====================
+CLOUD_ENABLED = False
+try:
+    CF_ACCOUNT_ID = st.secrets["CF_ACCOUNT_ID"]
+    CF_DB_ID = st.secrets["CF_DB_ID"]
+    CF_EMAIL = st.secrets["CF_EMAIL"]
+    CF_GLOBAL_KEY = st.secrets["CF_GLOBAL_KEY"]
+    CLOUD_ENABLED = True
+except Exception:
+    CLOUD_ENABLED = False
+
+TRIP_ID = st.query_params.get("trip", "default")
+
+PERSIST_KEYS = (
+    "trip_data",
+    "budget_data",
+    "travel_expenses",
+    "next_expense_id",
+    "extra_trip_costs",
+    "trip_revision",
+    "language",
+)
+
+
+def _d1(sql, params=None):
+    """向 Cloudflare D1 发送一条 SQL。"""
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+        f"/d1/database/{CF_DB_ID}/query"
+    )
+    resp = requests.post(
+        url,
+        headers={"X-Auth-Email": CF_EMAIL, "X-Auth-Key": CF_GLOBAL_KEY},
+        json={"sql": sql, "params": params or []},
+        timeout=20,
+    )
+    payload = resp.json()
+    if not payload.get("success"):
+        raise RuntimeError(payload.get("errors"))
+    result = payload.get("result") or []
+    return result[0].get("results", []) if result else []
+
+
+@st.cache_resource
+def _d1_init():
+    _d1(
+        """CREATE TABLE IF NOT EXISTS trip_state (
+            trip_id TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            updated_at TEXT
+        )"""
+    )
+    return True
+
+
+def load_cloud_state():
+    """页面首次加载时，把云端数据读回 session_state。"""
+    if not CLOUD_ENABLED or st.session_state.get("_cloud_loaded"):
+        return
+    st.session_state["_cloud_loaded"] = True
+    try:
+        _d1_init()
+        rows = _d1("SELECT payload FROM trip_state WHERE trip_id = ?", [TRIP_ID])
+        if not rows:
+            return
+        saved = json.loads(rows[0]["payload"])
+        for key in PERSIST_KEYS:
+            if key in saved:
+                st.session_state[key] = saved[key]
+        for flag_key, flag_value in (saved.get("done_flags") or {}).items():
+            st.session_state[flag_key] = flag_value
+    except Exception as exc:
+        st.session_state["_cloud_error"] = f"读取云端数据失败：{exc}"
+
+
+def save_cloud_state():
+    """把当前状态写回云端。"""
+    if not CLOUD_ENABLED:
+        return
+    data = {key: st.session_state.get(key) for key in PERSIST_KEYS}
+    data["done_flags"] = {
+        key: value
+        for key, value in st.session_state.items()
+        if isinstance(key, str) and key.startswith("done_")
+    }
+    try:
+        _d1_init()
+        _d1(
+            "INSERT INTO trip_state(trip_id, payload, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(trip_id) DO UPDATE SET payload = excluded.payload, "
+            "updated_at = excluded.updated_at",
+            [
+                TRIP_ID,
+                json.dumps(data, ensure_ascii=False),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ],
+        )
+        st.session_state.pop("_cloud_error", None)
+    except Exception as exc:
+        st.session_state["_cloud_error"] = f"保存到云端失败：{exc}"
+
+
+load_cloud_state()
+
 if st.query_params.get("demo") == "1" and not st.session_state["trip_data"]:
     st.session_state["trip_data"] = [
         {
@@ -661,6 +794,9 @@ if st.query_params.get("demo") == "1" and not st.session_state["trip_data"]:
 if st.session_state["active_module"] in ("chat", "settings"):
     st.title(f"🧸 {T['title']}")
     st.caption(T["subtitle"])
+
+if st.session_state.get("_cloud_error"):
+    st.warning(st.session_state["_cloud_error"])
 
 if st.session_state["active_module"] != "chat":
     if st.button(T["back_to_chat"], key="return_to_chat", icon=":material/arrow_back:"):
@@ -819,12 +955,14 @@ if st.session_state["active_module"] == "chat":
                     "accommodation": 0.0,
                 }
                 st.success(T["parse_ok"])
+                save_cloud_state()
             except (requests.RequestException, ValueError, KeyError, TypeError) as error:
                 st.error(f"{T['parse_error']}: {error}")
 
 
 def save_language_preference():
     st.session_state["language"] = st.session_state["language_selector"]
+    save_cloud_state()
 
 
 if st.session_state["active_module"] == "settings":
@@ -907,6 +1045,7 @@ def render_item_expenses(day_index, item_index):
                 "amount": amount,
             })
             st.session_state["next_expense_id"] += 1
+            save_cloud_state()
             st.rerun()
 
     if not day_expenses:
@@ -927,6 +1066,7 @@ def render_item_expenses(day_index, item_index):
             st.session_state["travel_expenses"] = [
                 entry for entry in st.session_state["travel_expenses"] if entry["id"] != expense["id"]
             ]
+            save_cloud_state()
             st.rerun()
 
 if st.session_state["active_module"] == "itinerary":
@@ -979,6 +1119,7 @@ if st.session_state["active_module"] == "itinerary":
                             type="primary" if is_done else "secondary",
                         ):
                             st.session_state[key] = not is_done
+                            save_cloud_state()
                             st.rerun()
                     with spot_columns[1]:
                         render_item_expenses(day_index, item_index)
@@ -1041,7 +1182,11 @@ if st.session_state["active_module"] == "progress":
             "flight": st.session_state[f"extra_flight_{revision}"],
             "accommodation": st.session_state[f"extra_accommodation_{revision}"],
         }
-        st.session_state["extra_trip_costs"] = extra_costs
+        if st.session_state["extra_trip_costs"] != extra_costs:
+            st.session_state["extra_trip_costs"] = extra_costs
+            save_cloud_state()
+        else:
+            st.session_state["extra_trip_costs"] = extra_costs
         extra_total = sum(extra_costs.values())
         actual_total += extra_total
 
